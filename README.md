@@ -27,17 +27,17 @@ Agents collect instructions, memory, documents and tool output faster than a mod
 
 ## Install
 
-This README describes 0.1.0-alpha.13 (0.1.0a13 on PyPI). It is a pre-release, so name the version.
+This README describes 0.1.0-alpha.14 (0.1.0a14 on PyPI). It is a pre-release, so name the version.
 
 ```toml
 # Rust: Cargo.toml
 [dependencies]
-harpe = "0.1.0-alpha.13"
+harpe = "0.1.0-alpha.14"
 ```
 
 ```bash
 # Python
-pip install harpe==0.1.0a13
+pip install harpe==0.1.0a14
 ```
 
 ## Quickstart

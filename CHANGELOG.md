@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.14] - 2026-11-30
+
 ### Fixed
 
 - Two-pass receipts under a failed write: `TwoPassBuild.emit()` now seals the build before it starts writing the
