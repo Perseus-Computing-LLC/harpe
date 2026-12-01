@@ -456,7 +456,8 @@ impl ContextBudgetEngine {
                         .fold(0usize, |acc, &i| gcd_usize(acc, unpinned[i].token_count))
                         .max(1);
                     let cap_g = remaining / g;
-                    let fit_w: Vec<usize> = fit.iter().map(|&i| unpinned[i].token_count / g).collect();
+                    let fit_w: Vec<usize> =
+                        fit.iter().map(|&i| unpinned[i].token_count / g).collect();
                     let fit_u: Vec<f64> = fit.iter().map(|&i| utilities[i]).collect();
                     match crate::knapsack::exact_knapsack(&fit_w, &fit_u, cap_g) {
                         Ok(chosen) => {
