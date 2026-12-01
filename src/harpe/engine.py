@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections import Counter
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from . import _native
@@ -126,8 +127,6 @@ class ContextBudgetEngine(ContextSynthesizer):
     ) -> None:
         self.token_counter = token_counter or HeuristicTokenCounter()
         self.hooks: List[PruningHook] = list(hooks or [])
-        # Which knapsack kernel the last synthesize() ran ("native" | "python" | "greedy"); see _solve_knapsack_dp.
-        self._knapsack_trace: Dict[str, Any] = {}
 
     def route(self, items: Iterable[Union[ContextItem, str]], threshold_tokens: Optional[int]) -> RouteDecision:
         """:func:`harpe.routing.route_by_fit` with this engine's token counter: whether to hand a whole
@@ -136,6 +135,19 @@ class ContextBudgetEngine(ContextSynthesizer):
 
     def register_hook(self, hook: PruningHook) -> None:
         self.hooks.append(hook)
+
+    @staticmethod
+    def _parse_finite_float(value: Any, name: str) -> float:
+        """Parse a numeric scoring parameter as a finite float, rejecting bool, NaN, and ±inf."""
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a finite number, not bool")
+        try:
+            fval = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"{name} must be finite, got {value!r}")
+        return fval
 
     @staticmethod
     def _compute_item_utility(
@@ -149,26 +161,27 @@ class ContextBudgetEngine(ContextSynthesizer):
         ``now`` is the reference time the recency decay is measured from. It is never the wall clock: the engine
         passes ``max(created_at)`` over the inputs so the same items always score the same, and with no ``now``
         the item is treated as current (decay 1.0)."""
-        curr_time = now if now is not None else item.created_at
-        delta_sec = max(0.0, curr_time - item.created_at)
+        created_at = ContextBudgetEngine._parse_finite_float(item.created_at, "created_at")
+        curr_time = ContextBudgetEngine._parse_finite_float(now, "now") if now is not None else created_at
+        delta_sec = max(0.0, curr_time - created_at)
         recency_decay = math.exp(-0.0001 * delta_sec)
 
         # Relevance / RRF component
-        rrf = item.metadata.get("rrf_score")
-        if rrf is None:
-            rel = item.metadata.get("relevance")
-            if rel is not None:
-                try:
-                    rrf = float(rel)
-                except (ValueError, TypeError):
-                    rrf = max(0.0, (100.0 - float(item.priority)) / 100.0)
+        rrf_raw = item.metadata.get("rrf_score")
+        if rrf_raw is None:
+            rel_raw = item.metadata.get("relevance")
+            if rel_raw is not None:
+                rrf = ContextBudgetEngine._parse_finite_float(rel_raw, "metadata['relevance']")
             else:
                 rrf = max(0.0, (100.0 - float(item.priority)) / 100.0)
         else:
-            rrf = float(rrf)
+            rrf = ContextBudgetEngine._parse_finite_float(rrf_raw, "metadata['rrf_score']")
 
         # Attention density component
-        attn_density = float(item.metadata.get("attention_density", 0.5))
+        attn_raw = item.metadata.get("attention_density", 0.5)
+        attn_density = 0.5 if attn_raw is None else ContextBudgetEngine._parse_finite_float(
+            attn_raw, "metadata['attention_density']"
+        )
 
         utility = 100.0 * (0.50 * rrf + 0.30 * attn_density + 0.20 * recency_decay)
         if is_temporal and has_temporal_anchor(item.content, item.metadata):
@@ -181,7 +194,16 @@ class ContextBudgetEngine(ContextSynthesizer):
         elif dim == CognitiveDimension.IDENTITY or dim == "identity":
             utility *= 1.10
 
-        return max(0.01, utility)
+        utility = max(0.01, utility)
+
+        # Soft suppression discount attached by SuppressionController.filter_and_damp (clamped to (0.0, 1.0])
+        raw_discount = item.metadata.get("suppression_discount")
+        if raw_discount is not None:
+            discount = ContextBudgetEngine._parse_finite_float(raw_discount, "metadata['suppression_discount']")
+            discount = min(1.0, max(1e-6, discount))
+            utility *= discount
+
+        return utility
 
     @staticmethod
     def _exact_knapsack(weights: List[int], utilities: List[float], capacity: int, min_block: int = 16) -> set:
@@ -378,9 +400,9 @@ class ContextBudgetEngine(ContextSynthesizer):
 
     @staticmethod
     def _refuse_duplicate_ids(items_list: Sequence[ContextItem], where: str) -> None:
-        ids = [it.id for it in items_list]
-        if len(set(ids)) != len(ids):
-            dupes = sorted({i for i in ids if ids.count(i) > 1})
+        counts = Counter(it.id for it in items_list)
+        if len(counts) != len(items_list):
+            dupes = sorted(i for i, c in counts.items() if c > 1)
             raise ValueError(f"duplicate ContextItem ids{where}: {dupes}")
 
     def _count_uncounted(self, items_list: Sequence[ContextItem]) -> List[ContextItem]:
@@ -454,6 +476,7 @@ class ContextBudgetEngine(ContextSynthesizer):
         is_temporal: bool = False,
         temporal_boost: float = 1.15,
         reference_time: Optional[float] = None,
+        trace: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[ContextItem], List[ContextItem]]:
         """Choose which prunable items fit in ``capacity`` under ``policy``. Returns ``(included, pruned)``;
         every input appears in exactly one of the two, and ``sum(token_count for included) <= capacity``.
@@ -476,10 +499,8 @@ class ContextBudgetEngine(ContextSynthesizer):
 
         if policy == PrunePolicy.LEAST_RELEVANT:
             def relevance_key(item: ContextItem) -> tuple[float, int]:
-                try:
-                    rel_float = float(item.metadata.get("relevance", 0.0))
-                except (ValueError, TypeError):
-                    rel_float = 0.0
+                raw_rel = item.metadata.get("relevance", 0.0)
+                rel_float = 0.0 if raw_rel is None else self._parse_finite_float(raw_rel, "metadata['relevance']")
                 if is_temporal and has_temporal_anchor(item.content, item.metadata):
                     rel_float *= temporal_boost
                 return (-rel_float, item.priority)
@@ -502,9 +523,10 @@ class ContextBudgetEngine(ContextSynthesizer):
             tail_tokens = 0
             tail_idx = len(chrono) - 1
             while tail_idx >= head_idx and tail_tokens + chrono[tail_idx].token_count <= capacity - prefix_tokens:
-                tail.insert(0, chrono[tail_idx])
+                tail.append(chrono[tail_idx])
                 tail_tokens += chrono[tail_idx].token_count
                 tail_idx -= 1
+            tail.reverse()
             included = prefix + tail
             kept = {id(x) for x in included}
             return included, [x for x in chrono if id(x) not in kept]
@@ -514,7 +536,7 @@ class ContextBudgetEngine(ContextSynthesizer):
                 self._compute_item_utility(it, is_temporal=is_temporal, temporal_boost=temporal_boost, now=reference_time)
                 for it in items
             ]
-            return self._solve_knapsack_dp(items, utilities, capacity, trace=self._knapsack_trace)
+            return self._solve_knapsack_dp(items, utilities, capacity, trace=trace)
 
         if policy == PrunePolicy.DUO_ATTENTION:
             # DuoAttention: attention sinks (oldest four) and the local window (newest four) are taken first in
@@ -536,7 +558,7 @@ class ContextBudgetEngine(ContextSynthesizer):
                 self._compute_item_utility(it, is_temporal=is_temporal, temporal_boost=temporal_boost, now=reference_time)
                 for it in middle
             ]
-            chosen_middle, _ = self._solve_knapsack_dp(middle, utilities, capacity, trace=self._knapsack_trace)
+            chosen_middle, _ = self._solve_knapsack_dp(middle, utilities, capacity, trace=trace)
             included = guaranteed + chosen_middle
             kept = {id(it) for it in included}
             return included, [it for it in items if id(it) not in kept]
@@ -614,6 +636,9 @@ class ContextBudgetEngine(ContextSynthesizer):
             raise ValueError("destination must be 'remote' or 'local'")
         if policy not in PrunePolicy.__members__.values():
             raise ValueError(f"unknown prune policy: {policy!r}")
+        if now is not None:
+            now = self._parse_finite_float(now, "now")
+        temporal_boost = self._parse_finite_float(temporal_boost, "temporal_boost")
 
         evaluated_intent, effective_budget, dynamic_budget_expanded = self._resolve_intent_and_budget(
             budget, query, intent, dynamic_budget, aggregation_factor, max_dynamic_factor
@@ -641,6 +666,9 @@ class ContextBudgetEngine(ContextSynthesizer):
                 resolved_items = [it for it in resolved_items if not self._withheld_from_remote(it)]
             self._refuse_duplicate_ids(withheld + resolved_items, " after the pre_prune hooks")
 
+        for it in resolved_items:
+            self._parse_finite_float(it.created_at, f"item[{it.id!r}].created_at")
+
         # Recency is measured from the newest item, not from the wall clock, so a replay scores identically.
         reference_time = now
         if reference_time is None and resolved_items:
@@ -654,7 +682,7 @@ class ContextBudgetEngine(ContextSynthesizer):
         policy_digest = pinned_policy_digest(pinned_items)
 
         control_overflow = pinned_tokens > available_capacity
-        self._knapsack_trace = {}
+        knapsack_trace: Dict[str, Any] = {}
         if pinned_tokens >= available_capacity:
             # Nothing else fits. Pinned items are kept even over the ceiling, so say so in the report rather
             # than hiding it behind budget_remaining=0; strict callers get an exception instead.
@@ -669,6 +697,7 @@ class ContextBudgetEngine(ContextSynthesizer):
                 is_temporal=evaluated_intent == QueryIntent.TEMPORAL,
                 temporal_boost=temporal_boost,
                 reference_time=reference_time,
+                trace=knapsack_trace,
             )
             # Rebuild input order from the objects each policy chose, never from ids: id membership would
             # re-admit every item sharing an id with a selected one and break the hard ceiling.
@@ -692,7 +721,7 @@ class ContextBudgetEngine(ContextSynthesizer):
             overflow_tokens=overflow,
             control_overflow=control_overflow,
             pinned_policy_digest=policy_digest,
-            knapsack_solver=self._knapsack_trace.get("solver"),
+            knapsack_solver=knapsack_trace.get("solver"),
             effective_budget=available_capacity,
             reference_time=reference_time,
             dimension_counts=dim_counts,

@@ -15,10 +15,12 @@ def format_official_cot_prompt(
 ) -> str:
     """Format prompt matching the official LongMemEval Chain-of-Thought (CoT) template.
 
-    Supports both positional calling conventions:
-    1. format_official_cot_prompt(retrieved_context, question_date, question_content)
-    2. format_official_cot_prompt(retrieved_context, question_content, question_date)
-    As well as explicit keyword arguments.
+    Positional calling conventions:
+    1. ``format_official_cot_prompt(retrieved_context, question_date, question_content)``
+    2. ``format_official_cot_prompt(retrieved_context, question_content)``
+
+    Explicit keyword arguments (``question_content=...``, ``question_date=...``) are recommended
+    to avoid positional ambiguity.
 
     Template schema:
     <context>

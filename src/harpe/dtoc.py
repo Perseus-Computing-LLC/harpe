@@ -11,6 +11,7 @@ Based on DTOC: Dynamic Tool Output Compression for Adaptive Context Management i
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from collections import OrderedDict
 from typing import Any, Dict, Optional, Tuple
@@ -128,43 +129,49 @@ class LRUArtifactStore(OrderedDict):
         self.max_bytes = int(max_bytes)
         self.total_bytes = 0
         self.evictions = 0
+        self._lock = threading.RLock()
 
     @staticmethod
     def _size(artifact: Any) -> int:
         return int(getattr(artifact, "raw_byte_size", 0) or len(str(getattr(artifact, "raw_payload", ""))))
 
     def __setitem__(self, key: str, artifact: Any) -> None:
-        if key in self:
-            self.total_bytes -= self._size(super().__getitem__(key))
-            super().__delitem__(key)
-        super().__setitem__(key, artifact)
-        self.total_bytes += self._size(artifact)
-        # len > 1: never evict the artifact just inserted, even when it alone exceeds the cap.
-        while self.total_bytes > self.max_bytes and len(self) > 1:
-            _, oldest = self.popitem(last=False)
-            self.total_bytes -= self._size(oldest)
-            self.evictions += 1
+        with self._lock:
+            if key in self:
+                self.total_bytes -= self._size(super().__getitem__(key))
+                super().__delitem__(key)
+            super().__setitem__(key, artifact)
+            self.total_bytes += self._size(artifact)
+            # len > 1: never evict the artifact just inserted, even when it alone exceeds the cap.
+            while self.total_bytes > self.max_bytes and len(self) > 1:
+                _, oldest = self.popitem(last=False)
+                self.total_bytes -= self._size(oldest)
+                self.evictions += 1
 
     def __delitem__(self, key: str) -> None:
-        self.total_bytes -= self._size(super().__getitem__(key))
-        super().__delitem__(key)
+        with self._lock:
+            self.total_bytes -= self._size(super().__getitem__(key))
+            super().__delitem__(key)
 
     def get(self, key: str, default: Any = None) -> Any:
-        if key in self:
-            self.move_to_end(key)
-            return super().__getitem__(key)
-        return default
+        with self._lock:
+            if key in self:
+                self.move_to_end(key)
+                return super().__getitem__(key)
+            return default
 
     def pop(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
-        if key in self:
-            value = super().__getitem__(key)
-            del self[key]
-            return value
-        return default
+        with self._lock:
+            if key in self:
+                value = super().__getitem__(key)
+                del self[key]
+                return value
+            return default
 
     def clear(self) -> None:
-        super().clear()
-        self.total_bytes = 0
+        with self._lock:
+            super().clear()
+            self.total_bytes = 0
 
 
 class DynamicToolCompressor:
@@ -284,8 +291,13 @@ class DynamicToolCompressor:
         # A ref already holding another tool's or another output is never replaced: restore() of that ref must keep
         # returning the output its placeholder summarized.
         held = self._store.get(ref_id)
-        if held is not None and (held.tool_name != tool_name or held.raw_payload != output):
-            raise ValueError(f"DTOC ref {ref_id} already holds a different tool output; refusing to replace it")
+        if held is not None:
+            if held.tool_name != tool_name or held.raw_payload != output:
+                raise ValueError(f"DTOC ref {ref_id} already holds a different tool output; refusing to replace it")
+            # Confidentiality is monotonic on re-compression of the identical output: never downgrade a held
+            # confidential artifact to non-confidential.
+            if held.confidential:
+                is_confidential = True
 
         # Generate preview summary
         effective_tail = max(self.tail_lines, 5) if (ec not in (None, 0) or is_partial) else self.tail_lines

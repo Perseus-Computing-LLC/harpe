@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import copy
+import math
+import re
 import secrets
 import time
 import uuid
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+_NUMERIC_METADATA_KEYS = ("relevance", "rrf_score", "attention_density", "suppression_discount")
+_FENCE_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _reject_bool(value: Any, field_name: str) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer, not bool")
+    return value
 
 
 class PrunePolicy(str, Enum):
@@ -41,27 +52,41 @@ class TokenBudget(BaseModel):
     tool_reserve: Optional[int] = Field(default=None, ge=0, description="Alias for reserved_tools.")
     completion_reserve: Optional[int] = Field(default=None, ge=0, description="Alias for reserved_completion.")
 
+    @field_validator(
+        "total_budget",
+        "reserved_completion",
+        "reserved_tools",
+        "safety_margin",
+        "system_reserve",
+        "tool_reserve",
+        "completion_reserve",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_budget_fields(cls, value: Any, info: Any) -> Any:
+        return _reject_bool(value, info.field_name)
+
     @model_validator(mode="before")
     @classmethod
     def _resolve_budget_aliases(cls, data: Any) -> Any:
         if isinstance(data, dict):
             data = dict(data)  # resolve on a copy: the caller's mapping is left as it was given
             # Support system_reserve -> safety_margin alias
-            if "system_reserve" in data and ("safety_margin" not in data or data["safety_margin"] == 0):
+            if data.get("system_reserve") is not None and ("safety_margin" not in data or data["safety_margin"] == 0):
                 data["safety_margin"] = data["system_reserve"]
-            elif "safety_margin" in data and "system_reserve" not in data:
+            elif "safety_margin" in data and data.get("system_reserve") is None:
                 data["system_reserve"] = data["safety_margin"]
 
             # Support tool_reserve -> reserved_tools alias
-            if "tool_reserve" in data and ("reserved_tools" not in data or data["reserved_tools"] == 0):
+            if data.get("tool_reserve") is not None and ("reserved_tools" not in data or data["reserved_tools"] == 0):
                 data["reserved_tools"] = data["tool_reserve"]
-            elif "reserved_tools" in data and "tool_reserve" not in data:
+            elif "reserved_tools" in data and data.get("tool_reserve") is None:
                 data["tool_reserve"] = data["reserved_tools"]
 
             # Support completion_reserve -> reserved_completion alias
-            if "completion_reserve" in data and ("reserved_completion" not in data or data["reserved_completion"] == 0):
+            if data.get("completion_reserve") is not None and ("reserved_completion" not in data or data["reserved_completion"] == 0):
                 data["reserved_completion"] = data["completion_reserve"]
-            elif "reserved_completion" in data and "completion_reserve" not in data:
+            elif "reserved_completion" in data and data.get("completion_reserve") is None:
                 data["completion_reserve"] = data["reserved_completion"]
         return data
 
@@ -96,7 +121,11 @@ class ContextItem(BaseModel):
     token_count: int = Field(default=0, ge=0, description="Calculated token length; 0 triggers counter calculation.")
     priority: int = Field(default=50, ge=0, le=100, description="Priority tier: 0 (highest/pinned) to 100 (disposable).")
     pinned: bool = Field(default=False, description="Whether this item is strictly immune to pruning.")
-    created_at: float = Field(default_factory=time.time, description="Unix timestamp of item creation.")
+    created_at: float = Field(
+        default_factory=time.time,
+        allow_inf_nan=False,
+        description="Unix timestamp of item creation.",
+    )
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Arbitrary item metadata.")
     dimension: Optional[Union[CognitiveDimension, str]] = Field(
         default=None,
@@ -107,6 +136,35 @@ class ContextItem(BaseModel):
         pattern="^(normal|confidential)$",
         description="'confidential' items are withheld whenever the destination is 'remote', even if pinned.",
     )
+
+    @field_validator("token_count", "priority", mode="before")
+    @classmethod
+    def _reject_bool_item_ints(cls, value: Any, info: Any) -> Any:
+        return _reject_bool(value, info.field_name)
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def _validate_created_at(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("created_at must be a finite float, not bool")
+        return value
+
+    @field_validator("metadata", mode="after")
+    @classmethod
+    def _validate_numeric_metadata(cls, value: Dict[str, Any]) -> Dict[str, Any]:
+        for key in _NUMERIC_METADATA_KEYS:
+            if key not in value or value[key] is None:
+                continue
+            raw = value[key]
+            if isinstance(raw, bool):
+                raise ValueError(f"metadata[{key!r}] must be a finite number, not bool")
+            try:
+                fval = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"metadata[{key!r}] must be a finite number, got {raw!r}") from exc
+            if not math.isfinite(fval):
+                raise ValueError(f"metadata[{key!r}] must be finite, got {raw!r}")
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -352,7 +410,14 @@ class SynthesisReport(BaseModel):
             return delimiter.join(item.content for item in self.included_items)
         if mixed_roles == "error":
             raise MixedRoleRenderError(sorted(roles))
-        nonce = fence_nonce if fence_nonce is not None else secrets.token_hex(8)
+        if fence_nonce is not None:
+            if not isinstance(fence_nonce, str) or not _FENCE_NONCE_RE.match(fence_nonce):
+                raise ValueError(
+                    "fence_nonce must be a non-empty string containing only ASCII letters, digits, '_' or '-'"
+                )
+            nonce = fence_nonce
+        else:
+            nonce = secrets.token_hex(8)
         blocks = [
             f'<harpe-role name="{it.role}" id="{_attr(it.id)}" fence="{nonce}">\n{it.content}\n</harpe-role fence="{nonce}">'
             for it in self.included_items

@@ -39,4 +39,5 @@ Repository = "https://github.com/Perseus-Computing-LLC/harpe"
 addopts = ["--import-mode=importlib"]
 pythonpath = ["src", "tests"]
 testpaths = ["tests"]
+python_files = ["test_*.py", "review*.py", "rv1110*.py"]
 
