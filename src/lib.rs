@@ -53,7 +53,7 @@
 
 pub mod knapsack;
 pub mod state_ledger;
-pub use knapsack::{exact_knapsack, KnapsackError};
+pub use knapsack::{exact_knapsack, KnapsackError, MAX_CELLS as KNAPSACK_MAX_CELLS};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -62,12 +62,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum PrunePolicy {
     /// First-In First-Out: Prune older context items first based on `created_at` timestamp.
     Fifo,
-    /// Priority-based: Retain items with lower priority numbers first (0 = highest priority).
+    /// Priority-based: Retain items with lower priority numbers first (0 = highest priority),
+    /// breaking ties newest `created_at` first.
     LowestPriority,
     /// Drop tail items that exceed available capacity in sequential order.
     TruncateTail,
     /// Discard items considered least relevant to the current objective.
     LeastRelevant,
+    /// Exact 0/1 knapsack DP over composite utility (`exact_knapsack` with GCD reduction and
+    /// density-greedy fallback above [`KNAPSACK_MAX_CELLS`]).
+    KnapsackDp,
 }
 
 /// Token budget configuration for an agent invocation turn.
@@ -372,7 +376,11 @@ impl ContextBudgetEngine {
         match policy {
             PrunePolicy::LowestPriority => {
                 let mut sorted = unpinned;
-                sorted.sort_by_key(|a| a.priority);
+                sorted.sort_by(|a, b| {
+                    a.priority
+                        .cmp(&b.priority)
+                        .then_with(|| b.created_at.total_cmp(&a.created_at))
+                });
                 for it in sorted {
                     if it.token_count <= remaining {
                         remaining -= it.token_count;
@@ -384,11 +392,7 @@ impl ContextBudgetEngine {
             }
             PrunePolicy::Fifo => {
                 let mut sorted = unpinned;
-                sorted.sort_by(|a, b| {
-                    b.created_at
-                        .partial_cmp(&a.created_at)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+                sorted.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
                 for it in sorted {
                     if it.token_count <= remaining {
                         remaining -= it.token_count;
@@ -402,6 +406,91 @@ impl ContextBudgetEngine {
                 for it in unpinned {
                     if it.token_count <= remaining {
                         remaining -= it.token_count;
+                        included_unpinned.push(it);
+                    } else {
+                        pruned_unpinned.push(it);
+                    }
+                }
+            }
+            PrunePolicy::KnapsackDp => {
+                let n = unpinned.len();
+                let reference_time = unpinned
+                    .iter()
+                    .map(|it| it.created_at)
+                    .filter(|t| t.is_finite())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let utilities: Vec<f64> = unpinned
+                    .iter()
+                    .map(|it| {
+                        let created = if it.created_at.is_finite() {
+                            it.created_at
+                        } else {
+                            0.0
+                        };
+                        let ref_t = if reference_time.is_finite() {
+                            reference_time
+                        } else {
+                            created
+                        };
+                        let delta = (ref_t - created).max(0.0);
+                        let recency_decay = (-0.0001 * delta).exp();
+                        let rrf = (100.0 - it.priority as f64).max(0.0) / 100.0;
+                        let attn_density = 0.5;
+                        (100.0 * (0.50 * rrf + 0.30 * attn_density + 0.20 * recency_decay))
+                            .max(0.01)
+                    })
+                    .collect();
+
+                let mut take = vec![false; n];
+                let mut fit = Vec::new();
+                for (i, it) in unpinned.iter().enumerate() {
+                    if it.token_count == 0 {
+                        take[i] = true;
+                    } else if it.token_count <= remaining {
+                        fit.push(i);
+                    }
+                }
+                if !fit.is_empty() {
+                    let g = fit
+                        .iter()
+                        .fold(0usize, |acc, &i| gcd_usize(acc, unpinned[i].token_count))
+                        .max(1);
+                    let cap_g = remaining / g;
+                    let fit_w: Vec<usize> = fit.iter().map(|&i| unpinned[i].token_count / g).collect();
+                    let fit_u: Vec<f64> = fit.iter().map(|&i| utilities[i]).collect();
+                    match crate::knapsack::exact_knapsack(&fit_w, &fit_u, cap_g) {
+                        Ok(chosen) => {
+                            for k in chosen {
+                                take[fit[k]] = true;
+                            }
+                        }
+                        Err(_) => {
+                            let mut by_density = fit.clone();
+                            by_density.sort_by(|&a, &b| {
+                                let da = utilities[a] / unpinned[a].token_count as f64;
+                                let db = utilities[b] / unpinned[b].token_count as f64;
+                                db.total_cmp(&da)
+                            });
+                            let mut used = 0usize;
+                            for &i in &by_density {
+                                if used + unpinned[i].token_count <= remaining {
+                                    take[i] = true;
+                                    used += unpinned[i].token_count;
+                                }
+                            }
+                            let mut by_utility = fit;
+                            by_utility.sort_by(|&a, &b| utilities[b].total_cmp(&utilities[a]));
+                            for i in by_utility {
+                                if !take[i] && used + unpinned[i].token_count <= remaining {
+                                    take[i] = true;
+                                    used += unpinned[i].token_count;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (i, it) in unpinned.into_iter().enumerate() {
+                    if take[i] {
                         included_unpinned.push(it);
                     } else {
                         pruned_unpinned.push(it);
@@ -431,6 +520,15 @@ impl ContextBudgetEngine {
             overflow_tokens: 0,
         })
     }
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 impl ContextSynthesizer for ContextBudgetEngine {
@@ -587,5 +685,79 @@ mod tests {
             .unwrap();
         assert!(!report.over_budget);
         assert_eq!(report.overflow_tokens, 0);
+    }
+
+    #[test]
+    fn test_lowest_priority_breaks_ties_newest_first() {
+        let engine = ContextBudgetEngine::default();
+        let budget = TokenBudget::new(10);
+        let older = ContextItem {
+            id: "older".into(),
+            role: "user".into(),
+            content: "old".into(),
+            token_count: 10,
+            priority: 50,
+            pinned: false,
+            created_at: 100.0,
+        };
+        let newer = ContextItem {
+            id: "newer".into(),
+            role: "user".into(),
+            content: "new".into(),
+            token_count: 10,
+            priority: 50,
+            pinned: false,
+            created_at: 200.0,
+        };
+        let report = engine
+            .synthesize(&[older, newer], &budget, PrunePolicy::LowestPriority)
+            .unwrap();
+        assert_eq!(report.included_items.len(), 1);
+        assert_eq!(report.included_items[0].id, "newer");
+    }
+
+    #[test]
+    fn test_knapsack_dp_selects_optimal_subset() {
+        let engine = ContextBudgetEngine::default();
+        let budget = TokenBudget::new(100);
+        // One heavy priority-10 item (60 tokens, utility ~80) vs two medium priority-20 items
+        // (50 tokens each, utility ~75 each -> combined ~150 > 80).
+        let heavy = ContextItem {
+            id: "heavy".into(),
+            role: "context".into(),
+            content: "heavy".into(),
+            token_count: 60,
+            priority: 10,
+            pinned: false,
+            created_at: 1000.0,
+        };
+        let pair_a = ContextItem {
+            id: "pair_a".into(),
+            role: "context".into(),
+            content: "a".into(),
+            token_count: 50,
+            priority: 20,
+            pinned: false,
+            created_at: 1000.0,
+        };
+        let pair_b = ContextItem {
+            id: "pair_b".into(),
+            role: "context".into(),
+            content: "b".into(),
+            token_count: 50,
+            priority: 20,
+            pinned: false,
+            created_at: 1000.0,
+        };
+        let report = engine
+            .synthesize(&[heavy, pair_a, pair_b], &budget, PrunePolicy::KnapsackDp)
+            .unwrap();
+        let ids: Vec<&str> = report
+            .included_items
+            .iter()
+            .map(|it| it.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["pair_a", "pair_b"]);
+        assert_eq!(report.consumed_tokens, 100);
     }
 }

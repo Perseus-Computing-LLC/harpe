@@ -33,48 +33,14 @@ from .routing import (
     route_by_fit,
 )
 
-# NVIDIA DLI Cognitive & Acceleration Extensions
-from .compression_vllm import (
-    BlackwellNVFP4Quantizer,
-    DuoAttentionKVCacheManager,
-    FlashAttention3Model,
-    ModelArchitectureSpec,
-    PagedKVCacheManager,
-    PrecisionFormat,
-    QuantizationAwareDistillationLoss,
-    VRAMFootprintEstimator,
-)
 from .state_graph import (
     END,
     START,
     CompiledGraph,
-    ReActAgent,
-    ReActStep,
     StaleFencingTokenError,
     StateGraph,
-    ToolDefinition,
-    ToolExecutionResult,
 )
-from .rag_triad import (
-    HyDEQueryTransformer,
-    RAGTriadEvaluator,
-    RAGTriadReport,
-    RetrievalCandidate,
-    TwoStageReranker,
-)
-from .cuda_memory import (
-    ManagedPage,
-    MemoryLocation,
-    UnifiedMemoryPrefetcher,
-    WarpCoalescingAnalyzer,
-)
-from .knowledge_engine import (
-    CatastrophicForgettingEstimator,
-    KnowledgeIncorporationSelector,
-    KnowledgeRecommendation,
-    KnowledgeRequirements,
-    KnowledgeStrategy,
-)
+from .state_ledger import Claim, StateLedger, StatePair
 
 from .open_loops import OpenLoop, OpenLoopStatus, OpenLoopTracker
 from .suppression import SuppressionController, SuppressionRule, SuppressionScope
@@ -134,38 +100,15 @@ __all__ = [
     "resolve_dynamic_budget",
     "resolve_relative_dates",
     "route_by_fit",
-    # NVIDIA DLI Extensions
-    "PrecisionFormat",
-    "ModelArchitectureSpec",
-    "VRAMFootprintEstimator",
-    "PagedKVCacheManager",
-    "DuoAttentionKVCacheManager",
-    "BlackwellNVFP4Quantizer",
-    "FlashAttention3Model",
-    "QuantizationAwareDistillationLoss",
+    # Stateful workflow graph & temporal state ledger
     "START",
     "END",
     "StateGraph",
     "CompiledGraph",
     "StaleFencingTokenError",
-    "ReActAgent",
-    "ReActStep",
-    "ToolDefinition",
-    "ToolExecutionResult",
-    "RetrievalCandidate",
-    "TwoStageReranker",
-    "HyDEQueryTransformer",
-    "RAGTriadEvaluator",
-    "RAGTriadReport",
-    "MemoryLocation",
-    "ManagedPage",
-    "UnifiedMemoryPrefetcher",
-    "WarpCoalescingAnalyzer",
-    "KnowledgeStrategy",
-    "KnowledgeRequirements",
-    "KnowledgeRecommendation",
-    "KnowledgeIncorporationSelector",
-    "CatastrophicForgettingEstimator",
+    "Claim",
+    "StatePair",
+    "StateLedger",
     # Governed Cognitive Extensions (CAAI / Evolution 2 Integration)
     "OpenLoop",
     "OpenLoopStatus",

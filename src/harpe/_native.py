@@ -32,7 +32,9 @@ def exact_knapsack(weights: Sequence[int], utilities: Sequence[float], capacity:
     """Indices (ascending) chosen by the Rust kernel; every weight must lie in ``1..=capacity``."""
     if _ext is None:
         raise RuntimeError("harpe_native is not installed")
-    return _ext.exact_knapsack(list(weights), [float(u) for u in utilities], capacity)
+    w = weights if isinstance(weights, list) else list(weights)
+    u = utilities if isinstance(utilities, list) else list(utilities)
+    return _ext.exact_knapsack(w, u, capacity)
 
 
 def crate_version() -> str:

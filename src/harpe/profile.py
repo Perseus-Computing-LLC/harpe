@@ -653,8 +653,32 @@ class ProfileLedger:
         self._statements: Dict[str, List[ProfileStatement]] = {name: [] for name in self.specs}
         self._sorted = True
         self._arrivals = 0  # add() calls that returned so far: the position of a turn given without an order
+        self._order_sample: Optional[Tuple] = None  # position of first committed turn (arrival or explicit)
+        self._explicit_order_len: Optional[int] = None  # tuple length of first committed explicit order
         self.latest_order: Optional[Tuple] = None
         self.latest_date: Optional[str] = None
+
+    def _validate_order(self, given: Optional[Tuple], position: Tuple) -> None:
+        """Validate ``order`` compatibility against earlier turns before mutating any state so a mismatched
+        order raises ``ValueError`` up front rather than poisoning ``statements()``/``render()`` with ``TypeError``."""
+        for elem in position:
+            if isinstance(elem, float) and elem != elem:
+                raise ValueError(f"order tuple contains NaN: {position!r}")
+        if given is not None and self._explicit_order_len is not None and len(given) != self._explicit_order_len:
+            raise ValueError(
+                f"order tuple length mismatch: expected {self._explicit_order_len}, got {len(given)}"
+            )
+        if self._order_sample is not None:
+            # Statements are sorted by ``position + (sentence_index,)``; check elementwise comparability
+            # including the trailing sentence-index slot so later sorts can never raise TypeError.
+            for a, b in zip(position + (0,), self._order_sample + (0,)):
+                try:
+                    _ = a < b
+                    _ = b < a
+                except TypeError as exc:
+                    raise ValueError(
+                        f"order tuple {position!r} is not comparable with earlier order {self._order_sample!r}"
+                    ) from exc
 
     # -- ingest -------------------------------------------------------------------------------------------------
     def add(self, unit_id: str, text: str, *, date: Optional[str] = None, order: Tuple = (),
@@ -674,13 +698,18 @@ class ProfileLedger:
         move ``latest_order``/``latest_date`` and takes no arrival position."""
         arrival = self._arrivals
         given = tuple(order) if order else None
-        moves_latest = given is not None and (self.latest_order is None or given > self.latest_order)
         position = given if given is not None else (arrival,)
+        self._validate_order(given, position)
+        moves_latest = given is not None and (self.latest_order is None or given > self.latest_order)
         found: List[ProfileStatement] = []
         if str(speaker).lower() == "user":
             found = self._read_turn(unit_id, text, date, position)
         # Commit: nothing above changed the ledger, and nothing below can raise.
         self._arrivals = arrival + 1
+        if self._order_sample is None:
+            self._order_sample = position
+        if given is not None and self._explicit_order_len is None:
+            self._explicit_order_len = len(given)
         if moves_latest:
             self.latest_order, self.latest_date = given, date
         for statement in found:
@@ -937,6 +966,8 @@ def _earlier_rank(r: ResolvedStatement) -> Tuple[bool, bool, Tuple]:
 
 
 def _select(resolved: List[ResolvedStatement], mutable: bool, limit: int) -> List[ResolvedStatement]:
+    if limit <= 0:
+        return []
     if len(resolved) <= limit:
         return resolved
     if mutable:
@@ -953,7 +984,12 @@ def _select(resolved: List[ResolvedStatement], mutable: bool, limit: int) -> Lis
     conflicting = [r for r in rest if r.status == "conflicting"]
     others = [r for r in rest if r.status != "conflicting"]
     room = limit - 1
-    keep = conflicting[-room:] if len(conflicting) >= room else conflicting + others[:room - len(conflicting)]
+    if room <= 0:
+        keep: List[ResolvedStatement] = []
+    elif len(conflicting) >= room:
+        keep = conflicting[-room:]
+    else:
+        keep = conflicting + others[:room - len(conflicting)]
     return [established] + sorted(keep, key=lambda r: r.statement.order)
 
 

@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections import deque
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from .models import CognitiveDimension, ContextItem
@@ -38,7 +39,7 @@ class AgentSelfHistoryTracker:
     """Manages the agent's reflective history and exports it as identity context."""
 
     def __init__(self, max_records: int = 50):
-        self._records: List[SelfHistoryRecord] = []
+        self._records: Deque[SelfHistoryRecord] = deque(maxlen=max_records)
         self._max_records = max_records
 
     def record_action(
@@ -58,8 +59,6 @@ class AgentSelfHistoryTracker:
             metadata=metadata or {},
         )
         self._records.append(rec)
-        if len(self._records) > self._max_records:
-            self._records.pop(0)
         return rec
 
     def get_recent(

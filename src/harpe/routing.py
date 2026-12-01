@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
@@ -127,10 +128,14 @@ def normalize_temporal_chunk(
         return content
 
     iso_str = ""
+    if isinstance(timestamp, bool):
+        raise ValueError("timestamp must not be bool")
     if isinstance(timestamp, (int, float)):
+        if not math.isfinite(float(timestamp)):
+            raise ValueError(f"timestamp must be finite, got {timestamp!r}")
         try:
             iso_str = datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime(format_str)
-        except (ValueError, OSError):
+        except (ValueError, OSError, OverflowError):
             iso_str = str(timestamp)
     elif isinstance(timestamp, datetime):
         iso_str = timestamp.strftime(format_str)
@@ -290,8 +295,10 @@ def _span(a: date, b: date) -> str:
     return f"{_day(a)} - {_day(b)}"
 
 
-def _shift_months(d: date, months: int) -> date:
+def _shift_months(d: date, months: int) -> Optional[date]:
     y, m = divmod(d.year * 12 + d.month - 1 + months, 12)
+    if not (1 <= y <= 9999):
+        return None
     return date(y, m + 1, 1)
 
 
@@ -300,14 +307,19 @@ def _count(word: str) -> int:
     return int(word) if word.isdigit() else _NUMBER_WORDS[word]
 
 
-def _offset(anchor: date, n: int, unit: str) -> str:
+def _offset(anchor: date, n: int, unit: str) -> Optional[str]:
     unit = unit.lower().rstrip("s")
-    if unit == "day":
-        return _day(anchor + timedelta(days=n))
-    if unit == "week":
-        return _day(anchor + timedelta(weeks=n))
+    try:
+        if unit == "day":
+            return _day(anchor + timedelta(days=n))
+        if unit == "week":
+            return _day(anchor + timedelta(weeks=n))
+    except OverflowError:
+        return None
     if unit == "month":
         d = _shift_months(anchor, n)
+        if d is None:
+            return None
         return f"{_MONTHS[d.month - 1].capitalize()} {d.year}"
     return str(anchor.year + n)
 
@@ -340,6 +352,8 @@ def _resolve(m: "re.Match[str]", anchor: date) -> Optional[str]:
         return "week of " + _day(monday)
     if g("mo"):
         d = _shift_months(anchor, {"last": -1, "next": 1}.get(g("mo_r").lower(), 0))
+        if d is None:
+            return None
         return f"{_MONTHS[d.month - 1].capitalize()} {d.year}"
     if g("yr"):
         return str(anchor.year + {"last": -1, "next": 1}.get(g("yr_r").lower(), 0))

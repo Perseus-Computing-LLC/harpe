@@ -1,22 +1,11 @@
-"""Agentic State Graph and ReAct Orchestration Engine.
-
-Derived from NVIDIA DLI: Building Agentic AI Applications with LLMs (course-v1:DLI+S-FX-41+V1).
-Provides:
-- Cyclic StateGraph workflow engine (nodes, edges, conditional routing, state checkpointing).
-- ReAct execution loop (Thought -> Action -> Observation) with strict JSON Schema / Pydantic validation.
-- Tool registry with automatic error-recovery and retry policies.
-- Concurrency isolation integration: binds node execution to atomic leases with monotonic fencing tokens.
-"""
+"""Cyclic StateGraph workflow engine with lease fencing-token enforcement."""
 
 from __future__ import annotations
 
 import copy
-import inspect
-import json
 import logging
 import threading
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
-from pydantic import BaseModel, Field
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -29,34 +18,6 @@ class StaleFencingTokenError(RuntimeError):
     """Raised by :meth:`CompiledGraph.invoke` when a run's lease fencing token is older than the newest token the
     graph has run under, or a run carries no token once one has been used: the run's lease was superseded, so it
     may not execute another node."""
-
-
-class ToolDefinition(BaseModel):
-    """Specification of an agent tool including schema validation."""
-    name: str
-    description: str
-    func: Any = Field(description="Callable execution target.")
-    args_schema: Optional[Type[BaseModel]] = Field(default=None, description="Pydantic model for argument validation.")
-
-
-class ToolExecutionResult(BaseModel):
-    """Structured result of executing a tool."""
-    tool_name: str
-    arguments: Dict[str, Any]
-    output: Any
-    success: bool
-    error: Optional[str] = None
-
-
-class ReActStep(BaseModel):
-    """One discrete iteration of the ReAct thought-action-observation cycle."""
-    step_index: int
-    thought: str
-    action_tool: Optional[str] = None
-    action_input: Optional[Dict[str, Any]] = None
-    observation: Optional[str] = None
-    is_terminal: bool = False
-    error: Optional[str] = None
 
 
 class StateGraph:
@@ -255,120 +216,3 @@ class CompiledGraph:
 
         current_state["_graph_history"] = history
         return current_state
-
-
-class ReActAgent:
-    """Production ReAct agent loop with schema validation and error-tolerant execution."""
-
-    def __init__(self, tools: Optional[List[ToolDefinition]] = None, max_iterations: int = 10) -> None:
-        self.tools: Dict[str, ToolDefinition] = {t.name: t for t in (tools or [])}
-        self.max_iterations = max_iterations
-
-    def register_tool(
-        self,
-        name: str,
-        description: str,
-        func: Callable[..., Any],
-        args_schema: Optional[Type[BaseModel]] = None,
-    ) -> ReActAgent:
-        """Register a tool with optional Pydantic input schema validation."""
-        self.tools[name] = ToolDefinition(
-            name=name,
-            description=description,
-            func=func,
-            args_schema=args_schema,
-        )
-        return self
-
-    def execute_tool(self, tool_name: str, arguments: Dict[str, Any]) -> ToolExecutionResult:
-        """Validate arguments against schema and execute tool safely."""
-        if tool_name not in self.tools:
-            return ToolExecutionResult(
-                tool_name=tool_name,
-                arguments=arguments,
-                output=None,
-                success=False,
-                error=f"Tool '{tool_name}' is not registered. Available tools: {list(self.tools.keys())}",
-            )
-
-        tool = self.tools[tool_name]
-        validated_kwargs = arguments
-
-        # Schema validation
-        if tool.args_schema:
-            try:
-                parsed_model = tool.args_schema(**arguments)
-                validated_kwargs = parsed_model.model_dump()
-            except Exception as schema_err:
-                return ToolExecutionResult(
-                    tool_name=tool_name,
-                    arguments=arguments,
-                    output=None,
-                    success=False,
-                    error=f"Schema validation error for '{tool_name}': {schema_err}",
-                )
-
-        try:
-            # Check function signature
-            sig = inspect.signature(tool.func)
-            if len(sig.parameters) == 1 and next(iter(sig.parameters.values())).annotation != inspect.Parameter.empty:
-                # If function accepts single dict parameter
-                res = tool.func(validated_kwargs)
-            else:
-                res = tool.func(**validated_kwargs)
-
-            return ToolExecutionResult(
-                tool_name=tool_name,
-                arguments=validated_kwargs,
-                output=res,
-                success=True,
-            )
-        except Exception as exec_err:
-            return ToolExecutionResult(
-                tool_name=tool_name,
-                arguments=validated_kwargs,
-                output=None,
-                success=False,
-                error=f"Runtime error in tool '{tool_name}': {exec_err}",
-            )
-
-    def run_step(
-        self,
-        step_index: int,
-        thought: str,
-        action_tool: Optional[str] = None,
-        action_input: Optional[Dict[str, Any]] = None,
-        is_final_answer: bool = False,
-        final_answer_text: Optional[str] = None,
-    ) -> ReActStep:
-        """Execute a single ReAct step with validation."""
-        if is_final_answer:
-            return ReActStep(
-                step_index=step_index,
-                thought=thought,
-                action_tool=None,
-                action_input=None,
-                observation=final_answer_text or thought,
-                is_terminal=True,
-            )
-
-        if not action_tool:
-            return ReActStep(
-                step_index=step_index,
-                thought=thought,
-                is_terminal=False,
-                error="Action specified without a target tool",
-            )
-
-        exec_res = self.execute_tool(action_tool, action_input or {})
-        obs = json.dumps(exec_res.output) if exec_res.success else f"ERROR: {exec_res.error}"
-
-        return ReActStep(
-            step_index=step_index,
-            thought=thought,
-            action_tool=action_tool,
-            action_input=action_input,
-            observation=obs,
-            is_terminal=False,
-            error=exec_res.error,
-        )
