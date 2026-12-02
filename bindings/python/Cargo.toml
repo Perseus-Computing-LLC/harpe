@@ -1,6 +1,6 @@
 [package]
 name = "harpe-native"
-version = "0.1.0-alpha.14"
+version = "0.1.0-alpha.15"
 edition = "2021"
 rust-version = "1.85"
 authors = ["Perseus Computing LLC <contact@perseuscomputing.com>"]
@@ -15,4 +15,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 harpe = { path = "../.." }
-pyo3 = { version = "0.30", features = ["extension-module"] }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "harpe"
-version = "0.1.0a14"
+version = "0.1.0a15"
 description = "Deterministic context synthesis and token budgeting for cognitive AI agents."
 readme = "README.md"
 authors = [
@@ -29,6 +29,8 @@ dependencies = ["pydantic>=2"]
 tiktoken = ["tiktoken>=0.7"]
 # harpe.two_pass writes its harpe.context_built receipt through argus-ledger, imported only when one is written.
 audit = ["argus-ledger>=0.1.0a9"]
+# Prebuilt Rust 0/1 knapsack kernel acceleration (optional; pure-Python fallback works everywhere).
+native = ["harpe-native==0.1.0a15"]
 
 [project.urls]
 Homepage = "https://telarch.ai/harpe"
