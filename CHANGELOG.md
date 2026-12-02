@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.15] - 2026-12-01
+
+### Added
+- **Prebuilt `harpe-native` wheels on PyPI.** Release builds now ship `abi3-py311` wheels for Linux `x86_64`,
+  Linux `aarch64`, macOS `universal2`, and Windows `x86_64` alongside the pure-Python `harpe` wheel
+  (installable via `pip install "harpe[native]==0.1.0a15"`).
+- **Typing & exports.** Added `src/harpe/py.typed` (PEP 561) and exported `StateLedger`, `Claim`, and `StatePair`
+  from top-level `harpe`.
+
+### Changed
+- **Removed unused simulator modules.** Deleted `cuda_memory.py`, `rag_triad.py`, and `knowledge_engine.py`, and
+  trimmed dead simulator stubs from `compression_vllm.py`, `state_graph.py`, and `__init__.py`.
+
+### Security & Reliability Fixes
+- **Strict numeric validation.** Rejected `bool` coercion on integer budget/priority fields and non-finite
+  (`NaN`/`±inf`) floats across `ContextItem`, `TokenBudget`, metadata scoring keys, and `engine.py`.
+- **Knapsack safety & GIL release.** Added `MAX_CELLS = 5_000_000`, `is_finite()`, and checked arithmetic error
+  guards in `src/knapsack.rs`; released the Python GIL via `py.detach()` in `harpe_native`; aligned Rust
+  `PrunePolicy::LowestPriority` tie-breaking and wired `PrunePolicy::KnapsackDp` in `src/lib.rs`.
+- **Suppression, ProfileLedger, and thread safety.** Wired clamped `suppression_discount` into
+  `_compute_item_utility`, fixed `is_expired(now=0.0)`, cached compiled regexes, eliminated shared
+  `self._knapsack_trace` mutation races in `ContextBudgetEngine`, fixed `ProfileLedger._select` when `room <= 0`,
+  and hardened `dtoc.py`, `self_history.py`, and `routing.py`.
+- **CI test coverage.** Enabled collection of all `review*.py` and `rv1110*.py` regression tests and added a
+  dedicated `HARPE_PURE_PYTHON=1` CI test pass.
+
 ## [0.1.0-alpha.14] - 2026-11-30
 
 ### Fixed
